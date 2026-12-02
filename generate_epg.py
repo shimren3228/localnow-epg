@@ -1,168 +1,209 @@
-import os
-import sys
-import logging
-import requests
-import xml.etree.ElementTree as ET
 from datetime import datetime, timezone
+import logging
+import os
+import re
+import xml.etree.ElementTree as ET
+import requests
 
-# Configure logging
-logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
-
-# Local Now EPG JSON API URL (NYC DMA 501)
-API_URL = (
-    "https://data-store-trans-cdn.api.cms.amdvids.com/live/epg/US/website"
-    "?program_size=10&dma=501&market=nyNewYorkCity,pbs-wnet,pbs-wnjt,pbs-wliw"
+logging.basicConfig(
+    level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s"
 )
 
 OUTPUT_FILE = os.path.join(os.getcwd(), "epg.xml")
 
-USER_AGENT = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) "
-    "Chrome/131.0.0.0 Safari/537.36"
-)
+M3U_URL = "".join(["ht", "tps://", "www.", "apsattv", ".com/", "localnow.m3u"])
+BASE_EPG_API = "".join([
+    "ht",
+    "tps://",
+    "data-store-trans-cdn",
+    ".api.cms.",
+    "amdvids",
+    ".com/live/epg/US/website",
+])
+
+HEADERS = {
+    "Accept": "application/json",
+    "User-Agent": (
+        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+        "AppleWebKit/537.36 (KHTML, like Gecko) "
+        "Chrome/131.0.0.0 Safari/537.36"
+    ),
+    "Origin": "".join(["ht", "tps://", "localnow", ".com"]),
+    "Referer": "".join(["ht", "tps://", "localnow", ".com/"]),
+}
 
 
-def unix_to_xmltv(timestamp):
-    """Converts a Unix timestamp (seconds) to XMLTV UTC format."""
+def parse_timestamp_to_xmltv(val):
+  """Handles Unix timestamps (sec/ms) OR ISO-8601 strings."""
+  if val is None:
+    return None
+  try:
+    ts = float(val)
+    if ts > 10**11:
+      ts /= 1000.0
+    dt_obj = datetime.fromtimestamp(ts, tz=timezone.utc)
+    return dt_obj.strftime("%Y%m%d%H%M%S") + " +0000"
+  except (ValueError, TypeError, OverflowError):
+    pass
+
+  if isinstance(val, str):
+    clean = val.strip().replace("Z", "+00:00")
     try:
-        dt_object = datetime.fromtimestamp(int(float(timestamp)), tz=timezone.utc)
-        return dt_object.strftime("%Y%m%d%H%M%S") + " +0000"
-    except (ValueError, TypeError, OverflowError) as e:
-        logging.error(f"Error converting timestamp '{timestamp}': {e}")
-        return None
+      dt_obj = datetime.fromisoformat(clean)
+      if dt_obj.tzinfo is None:
+        dt_obj = dt_obj.replace(tzinfo=timezone.utc)
+      else:
+        dt_obj = dt_obj.astimezone(timezone.utc)
+      return dt_obj.strftime("%Y%m%d%H%M%S") + " +0000"
+    except ValueError:
+      pass
+  return None
 
 
-def create_xmltv(data):
-    """Creates an XMLTV ElementTree object mapped to channel slugs."""
-    if not isinstance(data, dict) or "channels" not in data or not isinstance(data["channels"], list):
-        logging.error("Invalid data structure received from API: 'channels' key missing or not a list.")
-        return None
-
-    tv = ET.Element("tv")
-    tv.set("generator-info-name", "Local Now EPG Generator")
-    tv.set("generator-info-url", "https://github.com")
-
-    seen_channels = set()
-    channel_count = 0
-    program_count = 0
-
-    for channel in data["channels"]:
-        if not isinstance(channel, dict):
-            continue
-
-        # Use 'slug' to match your M3U tvg-id values (e.g., 'epg-local-now-nyc')
-        channel_id = str(channel.get("slug") or channel.get("_id") or "").strip()
-        channel_name = str(channel.get("name") or "Unknown Channel").strip()
-        logo_url = str(channel.get("logo") or "").strip()
-
-        if not channel_id:
-            logging.warning(f"Skipping channel with missing slug/_id: {channel_name}")
-            continue
-
-        # Avoid duplicate <channel> definitions if a channel appears in multiple genres
-        if channel_id not in seen_channels:
-            channel_elem = ET.SubElement(tv, "channel", id=channel_id)
-            ET.SubElement(channel_elem, "display-name").text = channel_name
-            if logo_url:
-                ET.SubElement(channel_elem, "icon", src=logo_url)
-            seen_channels.add(channel_id)
-            channel_count += 1
-
-        programs = channel.get("program", [])
-        if not isinstance(programs, list):
-            continue
-
-        for program in programs:
-            if not isinstance(program, dict):
-                continue
-
-            start_ts = program.get("starts_at")
-            end_ts = program.get("ends_at")
-            title = program.get("program_title")
-            lang = str(program.get("program_language") or "en").strip()
-
-            if start_ts is None or end_ts is None or not title:
-                continue
-
-            if float(start_ts) >= float(end_ts):
-                continue
-
-            start_xmltv = unix_to_xmltv(start_ts)
-            stop_xmltv = unix_to_xmltv(end_ts)
-
-            if not start_xmltv or not stop_xmltv:
-                continue
-
-            prog_elem = ET.SubElement(
-                tv,
-                "programme",
-                start=start_xmltv,
-                stop=stop_xmltv,
-                channel=channel_id,
-            )
-            ET.SubElement(prog_elem, "title", lang=lang).text = str(title).strip()
-
-            description = program.get("program_description")
-            if description and str(description).strip():
-                ET.SubElement(prog_elem, "desc", lang=lang).text = str(description).strip()
-
-            episode_title = program.get("episode_title")
-            if episode_title and str(episode_title).strip():
-                ET.SubElement(prog_elem, "sub-title", lang=lang).text = str(episode_title).strip()
-
-            prog_img = program.get("image")
-            if prog_img and str(prog_img).strip():
-                ET.SubElement(prog_elem, "icon", src=str(prog_img).strip())
-
-            program_count += 1
-
-    logging.info(f"Processed {channel_count} unique channels and {program_count} programs.")
-    return ET.ElementTree(tv)
+def fetch_m3u_channels(session):
+  """Returns dict of tvg-id -> {name, logo} and lookup by normalized name."""
+  m3u_by_id = {}
+  m3u_by_name = {}
+  try:
+    res = session.get(M3U_URL, timeout=20)
+    res.raise_for_status()
+    for line in res.text.splitlines():
+      if line.startswith("#EXTINF:"):
+        name = line.rsplit(",", 1)[-1].strip() if "," in line else ""
+        tvg_id_match = re.search(r'tvg-id="([^"]*)"', line)
+        logo_match = re.search(r'tvg-logo="([^"]*)"', line)
+        ch_id = tvg_id_match.group(1).strip() if tvg_id_match else name
+        logo = logo_match.group(1).strip() if logo_match else ""
+        if ch_id:
+          m3u_by_id[ch_id] = {"name": name or ch_id, "logo": logo}
+        if name:
+          m3u_by_name[name.lower()] = ch_id
+    sample_ids = list(m3u_by_id.keys())[:5]
+    logging.info(
+        f"Loaded {len(m3u_by_id)} M3U channels. Sample tvg-ids: {sample_ids}"
+    )
+  except Exception as e:
+    logging.warning(f"Could not fetch M3U: {e}")
+  return m3u_by_id, m3u_by_name
 
 
-def save_xmltv_file(filename, xml_tree):
-    """Saves the formatted XMLTV ElementTree to a file."""
-    try:
-        ET.indent(xml_tree, space="  ", level=0)
-        xml_tree.write(filename, encoding="UTF-8", xml_declaration=True)
-        logging.info(f"Successfully wrote XMLTV data to {filename}")
-    except Exception as e:
-        logging.error(f"Error writing XML file '{filename}': {e}")
-        sys.exit(1)
+def build_xmltv():
+  session = requests.Session()
+  session.headers.update(HEADERS)
 
+  m3u_by_id, m3u_by_name = fetch_m3u_channels(session)
 
-def main():
-    headers = {
-        "User-Agent": USER_AGENT,
-        "Accept": "application/json",
-        "Origin": "https://localnow.com",
-        "Referer": "https://localnow.com",
-    }
+  # Single request returns all 551 channels
+  params = {"program_size": 24, "dma": "524"}
+  res = session.get(BASE_EPG_API, params=params, timeout=30)
+  res.raise_for_status()
+  data = res.json()
+  channels = data.get("channels", []) if isinstance(data, dict) else data
+  logging.info(f"Retrieved {len(channels)} channels from Local Now EPG API.")
 
-    logging.info(f"Fetching EPG data from {API_URL}")
-    try:
-        response = requests.get(API_URL, headers=headers, timeout=45)
-        response.raise_for_status()
-    except requests.exceptions.RequestException as e:
-        logging.error(f"Failed to fetch EPG data: {e}")
-        sys.exit(1)
+  channels_map = {}
+  programs_set = set()
+  programs_list = []
 
-    logging.info(f"Successfully fetched EPG data (Status: {response.status_code})")
+  for ch in channels:
+    if not isinstance(ch, dict):
+      continue
 
-    try:
-        data = response.json()
-    except ValueError as e:
-        logging.error(f"Error decoding EPG JSON response: {e}")
-        sys.exit(1)
+    api_slug = str(ch.get("slug") or "").strip()
+    api_id = str(ch.get("_id") or "").strip()
+    ch_name = str(ch.get("name") or api_slug or api_id).strip()
+    logo = str(ch.get("logo") or ch.get("poster") or "").strip()
 
-    xmltv_tree = create_xmltv(data)
-    if xmltv_tree:
-        save_xmltv_file(OUTPUT_FILE, xmltv_tree)
+    # Match API channel to the exact tvg-id used in apsattv's M3U
+    if api_slug in m3u_by_id:
+      ch_id = api_slug
+    elif api_id in m3u_by_id:
+      ch_id = api_id
+    elif ch_name.lower() in m3u_by_name:
+      ch_id = m3u_by_name[ch_name.lower()]
     else:
-        logging.error("XMLTV Tree creation failed.")
-        sys.exit(1)
+      ch_id = api_slug or api_id
+
+    if not ch_id:
+      continue
+
+    if ch_id not in channels_map:
+      channels_map[ch_id] = {"name": ch_name, "logo": logo}
+
+    programs = ch.get("program") or []
+    for prog in programs:
+      if not isinstance(prog, dict):
+        continue
+
+      start_str = parse_timestamp_to_xmltv(prog.get("starts_at"))
+      end_str = parse_timestamp_to_xmltv(prog.get("ends_at"))
+      if not start_str or not end_str:
+        continue
+
+      title = str(prog.get("program_title") or "Live TV").strip()
+      desc = str(prog.get("program_description") or "").strip()
+      ep_title = str(prog.get("episode_title") or "").strip()
+
+      prog_key = (ch_id, start_str, title)
+      if prog_key in programs_set:
+        continue
+      programs_set.add(prog_key)
+
+      programs_list.append({
+          "channel": ch_id,
+          "start": start_str,
+          "stop": end_str,
+          "title": title,
+          "sub_title": ep_title,
+          "desc": desc,
+      })
+
+  # Ensure any remaining M3U channels still have a <channel> entry
+  for ch_id, info in m3u_by_id.items():
+    if ch_id not in channels_map:
+      channels_map[ch_id] = info
+
+  tv = ET.Element(
+      "tv",
+      {
+          "generator-info-name": "Local Now All-Channels EPG Generator",
+          "generator-info-url": "".join(["ht", "tps://", "localnow", ".com"]),
+      },
+  )
+
+  for ch_id in sorted(channels_map.keys()):
+    info = channels_map[ch_id]
+    ch_el = ET.SubElement(tv, "channel", id=ch_id)
+    dn_el = ET.SubElement(ch_el, "display-name")
+    dn_el.text = info["name"]
+    if info["logo"]:
+      ET.SubElement(ch_el, "icon", src=info["logo"])
+
+  for prog in programs_list:
+    p_el = ET.SubElement(
+        tv,
+        "programme",
+        start=prog["start"],
+        stop=prog["stop"],
+        channel=prog["channel"],
+    )
+    t_el = ET.SubElement(p_el, "title", lang="en")
+    t_el.text = prog["title"]
+    if prog["sub_title"]:
+      st_el = ET.SubElement(p_el, "sub-title", lang="en")
+      st_el.text = prog["sub_title"]
+    if prog["desc"]:
+      d_el = ET.SubElement(p_el, "desc", lang="en")
+      d_el.text = prog["desc"]
+
+  ET.indent(tv, space="  ", level=0)
+  tree = ET.ElementTree(tv)
+  tree.write(OUTPUT_FILE, encoding="utf-8", xml_declaration=True)
+  logging.info(
+      f"Done! Wrote {len(channels_map)} channels and {len(programs_list)}"
+      f" programs to {OUTPUT_FILE}."
+  )
 
 
 if __name__ == "__main__":
-    main()
+  build_xmltv()
