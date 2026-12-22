@@ -9,7 +9,7 @@ logging.basicConfig(
     level=logging.INFO, format="%(asctime)s - %(levelname)s - %(message)s"
 )
 
-OUTPUT_FILE = os.path.join(os.getcwd(), "epg.xml")
+OUTPUT_FILE = os.path.join(os.getcwd(), "epg.xml.gz")
 
 M3U_URL = "".join(["ht", "tps://", "www.", "apsattv", ".com/", "localnow.m3u"])
 BASE_EPG_API = "".join([
